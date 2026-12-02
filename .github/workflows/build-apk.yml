@@ -1,81 +1,91 @@
-
 name: Linex Cam APK Builder
 
 on:
   workflow_dispatch:
   push:
+    branches: [main]
     paths:
       - "*.zip"
-    branches:
-      - main
+      - ".github/workflows/build-apk.yml"
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Build Linex Cam
+    name: Build Linex Cam APK
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Find and extract project ZIP
+      - name: Locate and extract project ZIP
         shell: bash
         run: |
-          ZIP_FILE=$(find . -maxdepth 1 -type f \
-            -name "LinexCam-Android-Project-*.zip" | head -n 1)
-
+          set -euo pipefail
+          ZIP_FILE="$(find . -maxdepth 1 -type f -name 'LinexCam-Android-Project-*.zip' -print | sort -V | tail -n 1)"
           if [ -z "$ZIP_FILE" ]; then
-            echo "Project ZIP tidak ditemukan!"
+            echo "::error::Project ZIP LinexCam-Android-Project-*.zip tidak ditemukan di root repository."
             exit 1
           fi
-
-          echo "Found: $ZIP_FILE"
 
           mkdir -p "$RUNNER_TEMP/linexcam"
+          unzip -q "$ZIP_FILE" -d "$RUNNER_TEMP/linexcam"
 
-          unzip -q "$ZIP_FILE" \
-            -d "$RUNNER_TEMP/linexcam"
-
-          if [ ! -f "$RUNNER_TEMP/linexcam/LinexCam/app/build.gradle.kts" ]; then
-            echo "Struktur project tidak valid!"
+          PROJECT_DIR="$(find "$RUNNER_TEMP/linexcam" -type f -name settings.gradle.kts -printf '%h\n' -quit)"
+          if [ -z "$PROJECT_DIR" ] || [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ]; then
+            echo "::error::Struktur project Android tidak ditemukan di dalam ZIP."
+            find "$RUNNER_TEMP/linexcam" -maxdepth 4 -type f | head -80
             exit 1
           fi
 
-      - name: Setup Java 17
-        uses: actions/setup-java@v4
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Project found at: $PROJECT_DIR"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK
+      # Do not use android-actions/setup-android here:
+      # its default package list includes the removed SDK package "tools".
+      - name: Install Android SDK packages
+        shell: bash
         run: |
-          sdkmanager \
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::Android sdkmanager tidak ditemukan."
+            exit 1
+          fi
+
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" \
+            "platform-tools" \
             "platforms;android-35" \
             "build-tools;35.0.0"
 
-      - name: Setup Gradle 8.9
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+
+      - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
 
-      - name: Build Debug APK
+      - name: Build debug APK
+        shell: bash
         run: |
-          gradle \
-            -p "$RUNNER_TEMP/linexcam/LinexCam" \
-            --no-daemon \
-            assembleDebug
+          set -euo pipefail
+          gradle -p "$PROJECT_DIR" --no-daemon clean assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: LinexCam-APK
-          path: ${{ runner.temp }}/linexcam/LinexCam/app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ runner.temp }}/linexcam/**/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
           
